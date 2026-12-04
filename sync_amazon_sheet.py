@@ -1,5 +1,6 @@
 """
-sync_amazon_sheet.py - Sheet "Giang AMZ" -> Supabase (amz_inbound, amz_lots, amz_stock)
+sync_amazon_sheet.py - Sheet "Giang AMZ" -> Supabase (amz_inbound, amz_lots, amz_stock, amz_monthly_sales,
+amz_weekly_sales, amz_sm_monthly)
 Chay: pip install gspread google-auth supabase --break-system-packages && python sync_amazon_sheet.py
 Env: GOOGLE_SERVICE_ACCOUNT_JSON, SHEET_ID_AMZ (doan giua /d/ va /edit trong URL), SUPABASE_URL, SUPABASE_KEY
 """
@@ -174,6 +175,97 @@ def sync_weekly(sh):
     return out
 
 
+# Raw SM (Business Report theo child ASIN, nhieu thang xep chong) -> amz_sm_monthly
+# Doc cot theo TEN header (khong hardcode vi tri). CR tu tinh = Units Ordered / Sessions - Total,
+# khong dung cot Unit Session Percentage. 1 child ASIN co the co nhieu dong SKU trong cung thang:
+# sessions la cua ASIN (lap lai moi dong) -> lay MAX; units/sales -> cong.
+SM_GID = int(os.environ.get("SM_GID_AMZ", "460729363"))
+SM_TITLES = ("Raw SM", "SM")
+
+
+def money(v):
+    s = re.sub(r"[^0-9.\-]", "", str(v))
+    try:
+        return float(s) if s not in ("", "-", ".") else None
+    except ValueError:
+        return None
+
+
+def ym_of(v):  # '01/26' | '1/2026' | '1/1/2026' | '2026-01' -> '2026-01'
+    s = str(v).strip()
+    m = re.match(r"^(\d{4})-(\d{1,2})", s)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}"
+    p = s.split("/")
+    if len(p) in (2, 3) and all(x.isdigit() for x in p):
+        mo, y = int(p[0]), int(p[-1])
+        y += 2000 if y < 100 else 0
+        return f"{y:04d}-{mo:02d}" if 1 <= mo <= 12 else None
+    return None
+
+
+def sm_rows(sh, retries=3):
+    for i in range(retries):
+        try:
+            try:
+                return sh.get_worksheet_by_id(SM_GID).get_all_values()
+            except Exception:
+                for t in SM_TITLES:
+                    try:
+                        return sh.worksheet(t).get_all_values()
+                    except gspread.WorksheetNotFound:
+                        pass
+                raise RuntimeError("Khong thay tab SM (gid hoac ten Raw SM / SM)")
+        except Exception as e:
+            print(f"[retry] SM ({i+1}/{retries}): {e}")
+            time.sleep(5)
+    raise RuntimeError("Khong doc duoc tab SM")
+
+
+def sync_sm(sh):
+    rows = sm_rows(sh)
+    hi = next((i for i, r in enumerate(rows[:6]) if any(x.strip().lower() == "(child) asin" for x in r)), None)
+    if hi is None:
+        print("[amz_sm_monthly] Khong thay header '(Child) ASIN', bo qua.")
+        return []
+    hdr = [x.strip().lower() for x in rows[hi]]
+
+    def col(*names):
+        for n in names:
+            if n in hdr:
+                return hdr.index(n)
+        return None
+    ci = col("(child) asin")
+    cp = col("(parent) asin")
+    if cp is None and ci > 0 and hdr[ci - 1] == "":   # cot parent ASIN de trong header
+        cp = ci - 1
+    cs, cu, cm = col("sessions - total", "sessions"), col("units ordered"), col("month")
+    cv, ck, cmk = col("ordered product sales"), col("sku"), col("market")
+    cb, cn = col("brand"), col("product name", "title")
+    if None in (cs, cu, cm):
+        print(f"[amz_sm_monthly] Thieu cot Sessions/Units/Month (sessions={cs}, units={cu}, month={cm}), bo qua.")
+        return []
+    get = lambda r, i: c(r, i) if i is not None else ""
+    last = {}
+    for r in rows[hi + 1:]:
+        asin, ym = get(r, ci).upper(), ym_of(get(r, cm))
+        if not ASIN_RE.match(asin) or not ym or any(get(r, i) in ERR for i in (cs, cu)):
+            continue   # chi check loi o cot can dung (ACOS #DIV/0! khong lam rot dong)
+        mk = get(r, cmk).upper() or "—"
+        last[(asin, get(r, ck), ym, mk)] = {    # dong trung y het (dan 2 lan) -> giu dong cuoi
+            "s": num(get(r, cs)) or 0, "u": num(get(r, cu)) or 0, "v": money(get(r, cv)) or 0,
+            "parent": get(r, cp).upper(), "name": get(r, cn), "brand": get(r, cb)}
+    agg = {}
+    for (asin, _, ym, mk), x in last.items():
+        d = agg.setdefault((asin, mk, ym), {"asin": asin, "parent_asin": x["parent"], "product_name": x["name"],
+                                             "brand": x["brand"], "market": mk, "year_month": ym,
+                                             "sessions": 0, "units": 0, "sales": 0})
+        d["sessions"] = max(d["sessions"], x["s"])
+        d["units"] += x["u"]
+        d["sales"] = round(d["sales"] + x["v"], 2)
+    return list(agg.values())
+
+
 def refresh(sb, table, records):
     if not records:
         print(f"[{table}] rong, giu nguyen du lieu cu.")
@@ -192,6 +284,7 @@ def main():
     refresh(sb, "amz_stock", sync_stock(sh))
     refresh(sb, "amz_monthly_sales", sync_monthly(sh))
     refresh(sb, "amz_weekly_sales", sync_weekly(sh))
+    refresh(sb, "amz_sm_monthly", sync_sm(sh))
 
 
 if __name__ == "__main__":
