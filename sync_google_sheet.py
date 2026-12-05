@@ -743,54 +743,80 @@ def sync_freight(sh):
 
 
 # ============================================================
-# freight_detail <- tab "Freight", 2 bang con nam canh bang tong theo thang:
-#   cot G-L: Fulfillment fee + Unload fee theo tung Part Number
-#   cot M-Q: Leaping fee (Processing + Storage) theo tung Part Number
-# Gom theo (month, tp_code) de sau nay web tinh freight rieng cho tung
-# product_group (join qua Part Number, giong cach da lam voi Return).
+# freight_detail <- tab "Freight", cac bang con nam canh bang tong theo thang.
+# Doc theo TEN HEADER (row 1) nen doi thu tu / chen cot khong bi lech nua.
+# Moi bang con duoc nhan dien bang cot "Part Number"; cot Month = cot ngay
+# truoc no (header co the ghi "Month" hoac "Leaping fee" - chi can la ngay).
+# Trong moi bang con, lay cac cot theo ten:
+#   Fulfillment Sum            -> fulfillment_sum
+#   Unload Fee Sum             -> unload_fee_sum
+#   Total Processing Fee       -> processing_fee   (Leaping)
+#   Total Storage Fee          -> storage_fee      (Leaping storage)
+#   Storage Sum / Storage Fee Sum / Total Storage  -> storage_fee (CastleGate storage)
+#   (cot trong header ngay sau "Storage /unit" cung duoc coi la Storage Sum)
+# storage_fee = tong phi luu kho (CG + Leaping). Gom theo (month, tp_code).
 # ============================================================
+_FD_FIELD_BY_HEADER = {
+    "fulfillment sum": "fulfillment_sum",
+    "unload fee sum": "unload_fee_sum",
+    "unload sum": "unload_fee_sum",
+    "total processing fee": "processing_fee",
+    "processing fee sum": "processing_fee",
+    "total storage fee": "storage_fee",
+    "storage sum": "storage_fee",
+    "storage fee sum": "storage_fee",
+    "total storage": "storage_fee",
+}
+
+
 def sync_freight_detail(sh):
     ws = _worksheet_retry(sh, "Freight")
     rows = _get_values_retry(ws)
-    detail = {}  # (month, tp) -> {fulfillment_sum, unload_fee_sum, processing_fee, storage_fee}
+    if not rows:
+        return []
+    header = [h.strip() for h in rows[0]]
+    low = [h.lower() for h in header]
 
-    def add(month, tp, key, value):
-        if not month or not tp:
-            return
-        k = (month, tp)
-        if k not in detail:
-            detail[k] = {"fulfillment_sum": 0.0, "unload_fee_sum": 0.0, "processing_fee": 0.0, "storage_fee": 0.0}
-        detail[k][key] += value or 0.0
+    pn_cols = [i for i, h in enumerate(low) if h == "part number"]
+    blocks = []
+    for n, pc in enumerate(pn_cols):
+        end = pn_cols[n + 1] - 1 if n + 1 < len(pn_cols) else len(header)  # cot Month cua bang sau = pn_col - 1
+        fields = {}
+        for c in range(pc + 1, end):
+            key = _FD_FIELD_BY_HEADER.get(low[c])
+            if key is None and low[c] == "" and c - 1 >= 0 and low[c - 1] == "storage /unit":
+                key = "storage_fee"
+                print(f"[freight_detail] cot {chr(65 + c) if c < 26 else c} khong co header, dang hieu la Storage Sum "
+                      f"(nen dat ten 'Storage Sum' cho chac).")
+            if key:
+                fields.setdefault(key, []).append(c)
+        blocks.append({"month_col": pc - 1, "pn_col": pc, "fields": fields})
+        desc = ", ".join(f"{k}={'/'.join(chr(65 + c) for c in v)}" for k, v in fields.items())
+        print(f"[freight_detail] bang con: Month={chr(65 + pc - 1)} Part={chr(65 + pc)} -> {desc or 'KHONG THAY COT PHI NAO'}")
 
+    detail = {}
     for row in rows[1:]:
         if _row_has_error(row):
             continue
-
-        # Bang 2: G(6)=Month H(7)=Part Number I(8)=fee/unit J(9)=Fulfillment Sum
-        #         K(10)=Unload/unit L(11)=Unload Fee Sum
-        if len(row) > 9:
-            tp2_raw = row[7].strip() if len(row) > 7 else ""
-            if tp2_raw and tp2_raw.upper() != "TOTAL":
-                tps2 = _extract_tps(tp2_raw)
-                month2 = _normalize_month(row[6].strip()) if len(row) > 6 else None
-                if tps2 and month2:
-                    add(month2, tps2[0], "fulfillment_sum", _to_float(row[9]) if len(row) > 9 else 0)
-                    add(month2, tps2[0], "unload_fee_sum", _to_float(row[11]) if len(row) > 11 else 0)
-
-        # Bang 3: M(12)=Month N(13)=Part Number O(14)=Total Order
-        #         P(15)=Total Processing Fee Q(16)=Total Storage Fee
-        if len(row) > 15:
-            tp3_raw = row[13].strip() if len(row) > 13 else ""
-            if tp3_raw and tp3_raw.upper() != "TOTAL":
-                tps3 = _extract_tps(tp3_raw)
-                month3 = _normalize_month(row[12].strip()) if len(row) > 12 else None
-                if tps3 and month3:
-                    add(month3, tps3[0], "processing_fee", _to_float(row[15]) if len(row) > 15 else 0)
-                    add(month3, tps3[0], "storage_fee", _to_float(row[16]) if len(row) > 16 else 0)
+        for b in blocks:
+            tp_raw = row[b["pn_col"]].strip() if b["pn_col"] < len(row) else ""
+            if not tp_raw or tp_raw.upper() == "TOTAL":
+                continue
+            tps = _extract_tps(tp_raw)
+            month = _normalize_month(row[b["month_col"]].strip()) if b["month_col"] < len(row) else None
+            if not tps or not month:
+                continue
+            d = detail.setdefault((month, tps[0]), {"fulfillment_sum": 0.0, "unload_fee_sum": 0.0, "processing_fee": 0.0, "storage_fee": 0.0})
+            for key, cols in b["fields"].items():
+                for c in cols:
+                    if c < len(row):
+                        d[key] += _to_float(row[c]) or 0.0
 
     records = []
     for (month, tp), v in detail.items():
         total = v["fulfillment_sum"] + v["unload_fee_sum"] + v["processing_fee"] + v["storage_fee"]
+        if total == 0:
+            continue
         records.append({
             "month": month,
             "tp_code": tp,
@@ -800,6 +826,21 @@ def sync_freight_detail(sh):
             "storage_fee": round(v["storage_fee"], 2),
             "total_freight": round(total, 2),
         })
+
+    # Doi chieu voi bang tong theo thang (cot A-C) de biet thang nao chi tiet bi thieu
+    monthly = {}
+    for row in rows[1:]:
+        if len(row) >= 3 and _normalize_month(row[0].strip()) and row[1].strip():
+            m = _normalize_month(row[0].strip())
+            monthly.setdefault(m, {})
+            monthly[m][row[1].strip().lower()] = monthly[m].get(row[1].strip().lower(), 0) + (_to_float(row[2]) or 0)
+    for m in sorted(set(monthly) | {r["month"] for r in records}):
+        recs = [r for r in records if r["month"] == m]
+        s = lambda k: sum(r[k] for r in recs)
+        tot = monthly.get(m, {})
+        print(f"[freight_detail] {m}: chi tiet fulfillment ${s('fulfillment_sum'):,.0f} | storage ${s('storage_fee'):,.0f} | "
+              f"leaping proc ${s('processing_fee'):,.0f} || bang tong: fulfillment ${tot.get('fulfillment castlegate', 0):,.0f} | "
+              f"storage ${tot.get('storage', 0):,.0f} | leaping ${tot.get('leaping', 0):,.0f}")
     print(f"[freight_detail] {len(records)} dong (thang: {sorted(set(r['month'] for r in records))}).")
     return records
 
@@ -1217,8 +1258,8 @@ def build_ads_listing(sh):
 # ============================================================
 # inventory_snapshots <- chup ton kho MOI NGAY (khong full refresh, giu lich su)
 # Muc dich: dashboard biet thang nao SKU bi OOS / low stock bao nhieu ngay de
-# giai thich unit MoM giam. Ton = API CastleGate (bang live_inventory, cot
-# cg_in_stock_qty - cung cot dashboard dang dung) + ton sheet (BC Ton cot N).
+# giai thich unit MoM giam. Luu RIENG API CastleGate (bang live_inventory, cot
+# cg_in_stock_qty) va ton sheet (BC Ton cot N); dashboard tu lay max (cot N da gom CG).
 # SKU khong co vi tri CastleGate (dropship) -> cg_stock = NULL, chi co sheet.
 # ============================================================
 SNAPSHOT_KEEP_DAYS = 400
