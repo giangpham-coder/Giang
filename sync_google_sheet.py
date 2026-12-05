@@ -1322,6 +1322,103 @@ def sync_inventory_snapshot(supabase, stock_records):
           f"({sum(1 for r in records if r['cg_stock'] is not None)} co ton CG).")
 
 
+# ============================================================
+# listing_traffic_monthly <- tab "Traffic" (paste report Option Drill Down
+# cua Wayfair moi thang, noi tiep). Doc theo TEN header. Chi lay Wayfair US
+# va Wayfair Canada (English) - ban French khong co traffic rieng.
+# Cot "SKU Level" cua Sponsored Product thuc ra la so cua ca listing lap lai
+# cho tung ma nen KHONG dong bo (ads da co tu Ads API).
+# ============================================================
+TRAFFIC_TAB = "Traffic"
+_TRAFFIC_MARKET = {"wayfair us": "US", "wayfair canada (english)": "CA"}
+_MON3 = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def _traffic_month(s):
+    """'Nov 2026' -> '2026-11'; cung chap nhan '11/2026', '2026-11'."""
+    s = str(s or "").strip()
+    m = re.match(r"([A-Za-z]{3})[a-z]*\.?\s+(\d{4})", s)
+    if m and m.group(1).lower() in _MON3:
+        return f"{m.group(2)}-{_MON3[m.group(1).lower()]:02d}"
+    if re.match(r"^\d{4}-\d{2}", s):
+        return s[:7]
+    return _normalize_month(s)
+
+
+def sync_traffic(sh):
+    try:
+        ws = _worksheet_retry(sh, TRAFFIC_TAB)
+    except Exception:
+        print(f"[traffic] Khong tim thay tab '{TRAFFIC_TAB}', bo qua.")
+        return []
+    rows = _get_values_retry(ws)
+    if not rows:
+        return []
+    header = [h.strip().lower() for h in rows[0]]
+
+    def col(name):
+        try:
+            return header.index(name.lower())
+        except ValueError:
+            return None
+
+    idx = {
+        "month": col("Reporting Month"), "pn": col("Supplier Part Number"), "catalog": col("Brand Catalog"),
+        "listing": col("Wayfair Sku"), "name": col("Product Name"), "cls": col("Class Name"),
+        "revenue": col("Total Revenue"), "orders": col("Total Orders"), "units": col("Units Sold"),
+        "sessions": col("Sessions"), "atc": col("Add To Cart Rate"), "cvr": col("Conversion Rate"),
+    }
+    need = ["month", "pn", "catalog", "sessions"]
+    if any(idx[k] is None for k in need):
+        print(f"[traffic] Thieu cot bat buoc {[k for k in need if idx[k] is None]}, bo qua.")
+        return []
+
+    def get(row, k):
+        i = idx[k]
+        return row[i].strip() if i is not None and i < len(row) else ""
+
+    out = {}
+    skipped = 0
+    for row in rows[1:]:
+        if _row_has_error(row):
+            continue
+        market = _TRAFFIC_MARKET.get(get(row, "catalog").lower())
+        if not market:
+            continue
+        month = _traffic_month(get(row, "month"))
+        tps = _extract_tps(get(row, "pn"))
+        if not month or not tps:
+            skipped += 1
+            continue
+        sessions = _to_float(get(row, "sessions")) or 0
+        atc_raw = get(row, "atc")
+        atc_rate = _to_float(atc_raw)
+        if atc_rate is not None and "%" in atc_raw:   # sheet hien dang "8.26%" -> 0.0826
+            atc_rate /= 100
+        key = (month, market, tps[0])
+        r = out.setdefault(key, {"month": month, "market": market, "tp_code": tps[0],
+                                 "supplier_part_number": get(row, "pn"), "listing": get(row, "listing"),
+                                 "product_name": get(row, "name"), "class_name": get(row, "cls"),
+                                 "sessions": 0.0, "add_to_cart": 0.0, "orders": 0.0, "units": 0.0, "revenue": 0.0})
+        r["sessions"] += sessions
+        # Report chi cho TY LE add to cart -> doi ra so luot (ty le x sessions) de cong gop dung
+        r["add_to_cart"] += (atc_rate or 0) * sessions
+        r["orders"] += _to_float(get(row, "orders")) or 0
+        r["units"] += _to_float(get(row, "units")) or 0
+        r["revenue"] += _to_float(get(row, "revenue")) or 0
+
+    records = []
+    for r in out.values():
+        for k in ("sessions", "add_to_cart", "orders", "units", "revenue"):
+            r[k] = round(r[k], 2)
+        records.append(r)
+    months = sorted({r["month"] for r in records})
+    print(f"[traffic] {len(records)} dong ({', '.join(months)}); "
+          f"US sessions thang moi nhat: {sum(r['sessions'] for r in records if r['market'] == 'US' and months and r['month'] == months[-1]):,.0f}"
+          + (f"; bo qua {skipped} dong thieu thang/ma" if skipped else ""))
+    return records
+
+
 def _dedupe(records, on_conflict):
     """Loai bo dong trung key (giu dong cuoi cung = ban moi nhat), vi Postgres
     khong cho upsert 2 dong trung key trong cung 1 lenh."""
@@ -1373,6 +1470,11 @@ def main():
     upsert(supabase, "returns_monthly", sync_returns(sh), "product_id", dedupe_keys=None)
     upsert(supabase, "freight_monthly", sync_freight(sh), "month", dedupe_keys=None)
     upsert(supabase, "freight_detail", sync_freight_detail(sh), "month", dedupe_keys="month,tp_code")
+    # Traffic (Option Drill Down) - bang co the chua tao -> khong lam hong ca job
+    try:
+        upsert(supabase, "listing_traffic_monthly", sync_traffic(sh), "month", dedupe_keys="month,market,tp_code")
+    except Exception as exc:
+        print(f"[traffic] Bo qua: {exc} (da tao bang listing_traffic_monthly chua?)")
 
     # Tab "KW"/"PT" da bi xoa (Giang tu lam consolidator rieng) - bao ve
     # bang try/except de neu 2 tab nay khong ton tai, sync khong bi crash
